@@ -1,0 +1,204 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSuperAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'avinashhaibate04@gmail.com' ||
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin')
+      );
+    }
+
+    function isTenantOwner(tenantId) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/tenants/$(tenantId)) &&
+        get(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'fullName', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'fullName', 'email', 'phone', 'role', 'tenantId', 'createdAt', 'updatedAt']) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        data.role in ['business_admin', 'event_admin', 'super_admin'] &&
+        (!('tenantId' in data) || (data.tenantId is string && isValidId(data.tenantId))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenant(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'name', 'businessType', 'planId', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'ownerUid', 'name', 'businessType', 'city', 'planId', 'status', 'createdAt', 'updatedAt']) &&
+        data.tenantId is string && isValidId(data.tenantId) &&
+        data.ownerUid is string && isValidId(data.ownerUid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        data.businessType in ['Restaurant', 'Retail Shop', 'Wholesaler', 'Other'] &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 100)) &&
+        data.planId in ['starter', 'professional', 'enterprise'] &&
+        data.status in ['Active', 'Trial', 'Suspended'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'sku', 'name', 'category', 'price', 'stock', 'enabled', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'sku', 'name', 'category', 'price', 'stock', 'enabled', 'createdAt', 'updatedAt']) &&
+        data.tenantId == tenantId &&
+        data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 64 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+        data.price is number && data.price > 0 &&
+        data.stock is number && data.stock >= 0 &&
+        data.enabled is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'customerName', 'totalAmount', 'status', 'paymentStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['tenantId', 'customerName', 'totalAmount', 'status', 'paymentStatus', 'createdAt', 'updatedAt']) &&
+        data.tenantId == tenantId &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.totalAmount is number && data.totalAmount >= 0 &&
+        data.status in ['Pending', 'Confirmed', 'Preparing', 'Ready', 'Out for Delivery', 'Delivered', 'Cancelled'] &&
+        data.paymentStatus in ['Pending', 'Paid', 'COD Scheduled', 'Refunded', 'Failed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Connection probe path (authenticated users only)
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Privileged admin role registry (only super admins can read/write)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create, update, delete: if isSuperAdmin() && isValidId(adminId);
+    }
+
+    // Private User Profiles (PII isolated to owner or super admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().role == 'business_admin' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isSuperAdmin() ||
+          (request.auth.uid == userId &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt']))
+        );
+      allow delete: if isSuperAdmin() && isValidId(userId);
+    }
+
+    // Multi-tenant root documents
+    match /tenants/{tenantId} {
+      allow get: if isVerifiedUser() && isValidId(tenantId) && (existing().ownerUid == request.auth.uid || isSuperAdmin());
+      allow list: if isVerifiedUser() && (existing().ownerUid == request.auth.uid || isSuperAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(tenantId) &&
+        isValidTenant(incoming()) &&
+        incoming().tenantId == tenantId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().status == 'Active' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(tenantId) &&
+        isValidTenant(incoming()) &&
+        incoming().tenantId == existing().tenantId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isSuperAdmin() ||
+          (existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'businessType', 'city', 'planId', 'updatedAt']))
+        );
+      allow delete: if isSuperAdmin() && isValidId(tenantId);
+
+      // Tenant-scoped products (Master Gate checks parent tenant ownership)
+      match /products/{productId} {
+        allow get: if isValidId(tenantId) && isValidId(productId) && isTenantOwner(tenantId);
+        allow list: if isValidId(tenantId) && isTenantOwner(tenantId);
+        allow create: if isValidId(tenantId) && isValidId(productId) &&
+          isValidProduct(incoming(), tenantId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isTenantOwner(tenantId);
+        allow update: if isValidId(tenantId) && isValidId(productId) &&
+          isValidProduct(incoming(), tenantId) &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'category', 'price', 'stock', 'enabled', 'updatedAt']) &&
+          isTenantOwner(tenantId);
+        allow delete: if isValidId(tenantId) && isValidId(productId) && isTenantOwner(tenantId);
+      }
+
+      // Tenant-scoped orders (Master Gate + Terminal State Lock)
+      match /orders/{orderId} {
+        allow get: if isValidId(tenantId) && isValidId(orderId) && isTenantOwner(tenantId);
+        allow list: if isValidId(tenantId) && isTenantOwner(tenantId);
+        allow create: if isValidId(tenantId) && isValidId(orderId) &&
+          isValidOrder(incoming(), tenantId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isTenantOwner(tenantId);
+        allow update: if isValidId(tenantId) && isValidId(orderId) &&
+          isValidOrder(incoming(), tenantId) &&
+          incoming().tenantId == existing().tenantId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isSuperAdmin() ||
+            (isTenantOwner(tenantId) &&
+              !(existing().status in ['Delivered', 'Cancelled']) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAt']))
+          );
+        allow delete: if isSuperAdmin() && isValidId(tenantId) && isValidId(orderId);
+      }
+    }
+  }
+}
